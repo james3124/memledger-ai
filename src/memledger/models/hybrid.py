@@ -21,6 +21,7 @@ from torch import nn
 
 from .attention import (
     CausalSelfAttention,
+    KVShareState,
     LatentAttention,
     LatentKVCache,
     LayerKVCache,
@@ -33,6 +34,7 @@ from .linear_attention import GLAState, GatedLinearAttention
 from .looping import DampGate
 from .memory import MemoryState
 from .norm import RMSNorm
+from .opmech import ConsolidationScheduler, OrderGapStopper
 from .sparse_attention import IndexState
 
 
@@ -97,7 +99,7 @@ class DecoderLayer(nn.Module):
                 timescales=cfg.gla_head_timescales(),
             )
         elif cfg.kv_latent_dim > 0:
-            self.mixer = LatentAttention(cfg)
+            self.mixer = LatentAttention(cfg, run_indexer=run_indexer)
         else:
             self.mixer = CausalSelfAttention(cfg, run_indexer=run_indexer)
         self.mlp_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
@@ -114,10 +116,28 @@ class DecoderLayer(nn.Module):
         memory: MemoryState | None = None,
         position_ids: torch.Tensor | None = None,
         index_state: IndexState | None = None,
+        share_state: KVShareState | None = None,
+        share_key: int | None = None,
+        share_anchor: bool = True,
     ) -> tuple[torch.Tensor, LayerKVCache | LatentKVCache | GLAState | None]:
         hidden = self.mixer_norm(x)
         if self.use_linear:
             mixed, present = self.mixer(hidden, past, use_cache)
+        elif isinstance(self.mixer, LatentAttention):
+            mixed, present = self.mixer(
+                hidden,
+                cos,
+                sin,
+                past,
+                use_cache,
+                attention_mask,
+                memory,
+                position_ids,
+                index_state,
+                share_state=share_state,
+                share_key=share_key,
+                share_anchor=share_anchor,
+            )
         else:
             mixed, present = self.mixer(
                 hidden,
@@ -248,6 +268,9 @@ class MemLedgerLM(nn.Module):
         layer_mask = attention_mask if past_key_values is None else None
 
         cache_slot = 0
+        share_state = (
+            KVShareState() if self.cfg.kv_share_layers > 1 else None
+        )
 
         def apply_layer(index: int, current: torch.Tensor) -> torch.Tensor:
             nonlocal cache_slot
@@ -255,6 +278,13 @@ class MemLedgerLM(nn.Module):
                 None if past_key_values is None else past_key_values.layers[cache_slot]
             )
             cache_slot += 1
+            share_key = None
+            share_anchor = True
+            if share_state is not None:
+                share_key = (index // self.cfg.kv_share_layers) * self.cfg.kv_share_layers
+                share_anchor = index == share_key
+                if not share_anchor:
+                    layer_past = None
             updated, present = self.layers[index](
                 current,
                 cos,
@@ -265,6 +295,9 @@ class MemLedgerLM(nn.Module):
                 memory,
                 positions,
                 index_state,
+                share_state=share_state,
+                share_key=share_key,
+                share_anchor=share_anchor,
             )
             presents.append(present)
             if output_hidden_states:
@@ -274,17 +307,48 @@ class MemLedgerLM(nn.Module):
         segments = self.cfg.loop_plan(loop_passes_override)
         current_layer = 0
         gate_idx = 0
+        opmech_active = self.cfg.opmech_enabled and not use_cache
         for start, end, passes in segments:
             for i in range(current_layer, start):
                 x = apply_layer(i, x)
+            use_opmech = opmech_active and passes > 1
+            stopper = (
+                OrderGapStopper(self.cfg.opmech_eps, window=self.cfg.opmech_window)
+                if use_opmech
+                else None
+            )
+            scheduler = (
+                ConsolidationScheduler(cost=self.cfg.opmech_cost)
+                if use_opmech and self.cfg.opmech_cost > 0
+                else None
+            )
             for pass_idx in range(passes):
                 pass_input = x
                 for i in range(start, end):
                     x = apply_layer(i, x)
-                if pass_idx < passes - 1 and self.damp_gates:
-                    gate = self.damp_gates[min(gate_idx, len(self.damp_gates) - 1)]
-                    x = gate(pass_input, x)
-                    gate_idx += 1
+                if pass_idx < passes - 1:
+                    continue_passes = True
+                    if use_opmech:
+                        # OpMech order gap proxy: normalized hidden-state change
+                        # across one refinement pass.
+                        reference = pass_input.detach().float()
+                        delta = x.detach().float() - reference
+                        denom = reference.pow(2).mean().sqrt().clamp_min(1e-8)
+                        gap = float(delta.pow(2).mean().sqrt() / denom)
+                        settled = stopper.update(gap)
+                        consolidated = (
+                            scheduler.update(gap) if scheduler is not None else False
+                        )
+                        continue_passes = not (settled or consolidated)
+                    if continue_passes:
+                        if self.damp_gates:
+                            gate = self.damp_gates[
+                                min(gate_idx, len(self.damp_gates) - 1)
+                            ]
+                            x = gate(pass_input, x)
+                            gate_idx += 1
+                    else:
+                        break
             current_layer = end
         for i in range(current_layer, self.cfg.n_layers):
             x = apply_layer(i, x)

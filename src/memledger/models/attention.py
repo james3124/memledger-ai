@@ -10,7 +10,7 @@ eviction helpers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -309,6 +309,43 @@ class LatentKVCache:
         )
 
 
+@dataclass
+class SharedLatent:
+    """The shared KV latent + positions for one cross-layer sharing group."""
+
+    c: torch.Tensor | QuantizedTensor
+    pos: torch.Tensor
+
+
+@dataclass
+class KVShareState:
+    """Per-forward handoff of anchor caches to non-anchor latent layers."""
+
+    latents: dict[int, SharedLatent] = field(default_factory=dict)
+
+
+def _spill_row(
+    cache: torch.Tensor | QuantizedTensor,
+    batch_idx: int,
+    seq_dim: int,
+    index: torch.Tensor,
+) -> torch.Tensor | QuantizedTensor:
+    """Extract one batch row's evicted tokens as a sequence-first payload."""
+    if isinstance(cache, QuantizedTensor):
+        one = cache.index_select(0, torch.tensor([batch_idx], device=cache.data.device))
+        picked = one.gather(seq_dim, index[None, :])
+        data = picked.data.squeeze(0)
+        scale = picked.scale.squeeze(0)
+        if seq_dim > 1:
+            data = data.transpose(0, seq_dim - 1).contiguous()
+            scale = scale.transpose(0, seq_dim - 1).contiguous()
+        return QuantizedTensor(data, scale, picked.bits)
+    row = cache[batch_idx].index_select(seq_dim - 1, index)
+    if seq_dim > 1:
+        row = row.transpose(0, seq_dim - 1)
+    return row.contiguous()
+
+
 # ---------------------------------------------------------------------------
 # Attention layers
 
@@ -338,6 +375,7 @@ class CausalSelfAttention(nn.Module):
                 torch.randn(cfg.n_heads, cfg.sparse_ref_queries, cfg.head_dim) * 0.02
             )
         self.run_indexer = run_indexer
+        self.host_prefetch_k = cfg.host_prefetch_k
         self.host_store = HostKVStore(cfg.host_blocks) if cfg.host_paging else None
         self.q_proj = nn.Linear(cfg.d_model, cfg.n_heads * cfg.head_dim, bias=False)
         self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
@@ -367,6 +405,21 @@ class CausalSelfAttention(nn.Module):
         q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k, v = self._project_kv(x)
         q, k = apply_rope(q, k, cos, sin)
+
+        if (
+            self.host_store is not None
+            and self.host_prefetch_k
+            and past is not None
+            and len(self.host_store)
+        ):
+            repeat = self.n_heads // self.n_kv_heads
+            grouped_q = q.reshape(
+                bsz, self.n_kv_heads, repeat, seq_len, self.head_dim
+            ).amax(dim=2)
+            for b in range(bsz):
+                self.host_store.prefetch(
+                    grouped_q[b, :, -1].reshape(-1), top_k=self.host_prefetch_k
+                )
 
         bits = self.kv_bits if use_cache else 16
         k_new = maybe_quantize(k, bits)
@@ -470,22 +523,19 @@ class CausalSelfAttention(nn.Module):
             score = accumulated_score(q[:, :, -1], k_text, score, self.n_kv_heads)
             keep = eviction_indices(score, self.cache_budget, self.cache_window)
             if keep is not None:
-                if self.host_store is not None and bsz > 1:
-                    raise ValueError("host paging currently supports batch size 1")
-                if (
-                    self.host_store is not None
-                    and bsz == 1
-                    and isinstance(k_stored, torch.Tensor)
-                ):
-                    evicted = torch.ones(
-                        k_stored.shape[2], dtype=torch.bool, device=x.device
-                    )
-                    evicted[keep[0]] = False
-                    index = evicted.nonzero(as_tuple=False).squeeze(1)
-                    if index.numel():
-                        k_evicted = k_stored[0].index_select(1, index).transpose(0, 1)
-                        v_evicted = v_stored[0].index_select(1, index).transpose(0, 1)
-                        self.host_store.put((k_evicted, v_evicted))
+                if self.host_store is not None:
+                    total = k_stored.shape[2]
+                    for b in range(bsz):
+                        evicted = torch.ones(total, dtype=torch.bool, device=x.device)
+                        evicted[keep[b]] = False
+                        index = evicted.nonzero(as_tuple=False).squeeze(1)
+                        if index.numel():
+                            self.host_store.put(
+                                (
+                                    _spill_row(k_stored, b, 2, index),
+                                    _spill_row(v_stored, b, 2, index),
+                                )
+                            )
                 k_stored = gather_cache(k_stored, 2, keep)
                 v_stored = gather_cache(v_stored, 2, keep)
                 score = score.gather(1, keep)
@@ -506,10 +556,11 @@ class LatentAttention(nn.Module):
 
     K/V are reconstructed on read. RoPE is applied to the reconstructed keys
     using their stored absolute positions, which keeps the incremental path
-    exactly equivalent to a full forward.
+    exactly equivalent to a full forward. Supports block-sparse prefill,
+    quantized/paged caches, and cross-layer latent sharing (``KVShareState``).
     """
 
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, cfg: ModelConfig, run_indexer: bool = True):
         super().__init__()
         self.n_heads = cfg.n_heads
         self.n_kv_heads = cfg.n_kv_heads
@@ -518,6 +569,20 @@ class LatentAttention(nn.Module):
         self.cache_budget = cfg.cache_budget
         self.cache_window = cfg.cache_window
         self.kv_bits = cfg.kv_bits
+        self.sparse_block_size = cfg.sparse_block_size
+        self.sparse_topk = cfg.sparse_topk_blocks
+        self.sparse_local = cfg.sparse_local_blocks
+        self.sparse_selector = cfg.sparse_selector
+        self.sparse_beam_width = cfg.sparse_beam_width
+        self.sparse_branching = cfg.sparse_branching
+        self.sparse_top_p = cfg.sparse_top_p
+        self.run_indexer = run_indexer
+        self.host_prefetch_k = cfg.host_prefetch_k
+        self.reference_queries = None
+        if cfg.sparse_selector == "hierarchical" and cfg.sparse_ref_queries > 0:
+            self.reference_queries = nn.Parameter(
+                torch.randn(cfg.n_heads, cfg.sparse_ref_queries, cfg.head_dim) * 0.02
+            )
         self.host_store = HostKVStore(cfg.host_blocks) if cfg.host_paging else None
         self.register_buffer(
             "inv_freq", rope_frequencies(cfg.head_dim, cfg.rope_theta), persistent=False
@@ -534,6 +599,18 @@ class LatentAttention(nn.Module):
         v = self.v_up(c).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         return k, v
 
+    def _rotated_kv(
+        self,
+        c_stored: torch.Tensor | QuantizedTensor,
+        pos_all: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        c_all = dequantize(c_stored, dtype)
+        k_text, v_text = self._up(c_all)
+        cos_k, sin_k = rope_embeddings(pos_all, self.inv_freq, dtype)
+        k_text = k_text * cos_k[:, None] + rotate_half(k_text) * sin_k[:, None]
+        return k_text, v_text
+
     def forward(
         self,
         x: torch.Tensor,
@@ -544,38 +621,76 @@ class LatentAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         memory: MemoryState | None = None,
         position_ids: torch.Tensor | None = None,
-        index_state=None,
+        index_state: IndexState | None = None,
+        share_state: KVShareState | None = None,
+        share_key: int | None = None,
+        share_anchor: bool = True,
     ) -> tuple[torch.Tensor, LatentKVCache | None]:
         bsz, seq_len, _ = x.shape
 
-        q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        q = apply_rope_single(q, cos, sin)
-
-        c_new = maybe_quantize(self.kv_down(x), self.kv_bits if use_cache else 16)
-        if position_ids is None:
-            offset = past.length if past is not None else 0
-            new_pos = torch.arange(offset, offset + seq_len, device=x.device).expand(bsz, -1)
+        shared = share_state is not None and not share_anchor
+        shared_past_len = 0
+        if shared:
+            if share_key is None or share_key not in share_state.latents:
+                raise ValueError(
+                    "cross-layer KV sharing requires the anchor layer to run first"
+                )
+            entry = share_state.latents[share_key]
+            c_stored = entry.c
+            pos_all = entry.pos
+            shared_past_len = max(0, c_stored.shape[1] - seq_len)
+            score = None
+            k_text, v_text = self._rotated_kv(c_stored, pos_all, x.dtype)
         else:
-            new_pos = position_ids.to(x.device)[None, :].expand(bsz, -1)
+            q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+            q = apply_rope_single(q, cos, sin)
 
-        if past is not None:
-            if seq_len != 1 and past.budget > 0:
-                raise ValueError("multi-token verification requires an unpruned cache")
-            c_stored = cat_cache(past.c, c_new, dim=1)
-            pos_all = torch.cat((past.pos, new_pos), dim=1)
-            score = torch.cat(
-                (past.score, torch.zeros(bsz, seq_len, device=x.device, dtype=past.score.dtype)),
-                dim=1,
-            )
-        else:
-            c_stored = c_new
-            pos_all = new_pos
-            score = torch.zeros(bsz, seq_len, device=x.device, dtype=torch.float32)
+            c_new = maybe_quantize(self.kv_down(x), self.kv_bits if use_cache else 16)
+            if position_ids is None:
+                offset = past.length if past is not None else 0
+                new_pos = torch.arange(offset, offset + seq_len, device=x.device).expand(bsz, -1)
+            else:
+                new_pos = position_ids.to(x.device)[None, :].expand(bsz, -1)
 
-        c_all = dequantize(c_stored, x.dtype)
-        k_text, v_text = self._up(c_all)
-        cos_k, sin_k = rope_embeddings(pos_all, self.inv_freq, x.dtype)
-        k_text = k_text * cos_k[:, None] + rotate_half(k_text) * sin_k[:, None]
+            if past is not None:
+                if seq_len != 1 and past.budget > 0:
+                    raise ValueError("multi-token verification requires an unpruned cache")
+                c_stored = cat_cache(past.c, c_new, dim=1)
+                pos_all = torch.cat((past.pos, new_pos), dim=1)
+                score = torch.cat(
+                    (
+                        past.score,
+                        torch.zeros(bsz, seq_len, device=x.device, dtype=past.score.dtype),
+                    ),
+                    dim=1,
+                )
+            else:
+                c_stored = c_new
+                pos_all = new_pos
+                score = torch.zeros(bsz, seq_len, device=x.device, dtype=torch.float32)
+
+            k_text, v_text = self._rotated_kv(c_stored, pos_all, x.dtype)
+
+            if (
+                self.host_store is not None
+                and self.host_prefetch_k
+                and past is not None
+                and len(self.host_store)
+            ):
+                last = c_stored.shape[1] - 1
+                last_index = torch.full((bsz, 1), last, dtype=torch.long, device=x.device)
+                c_last = dequantize(gather_cache(c_stored, 1, last_index), x.dtype)
+                for b in range(bsz):
+                    self.host_store.prefetch(
+                        c_last[b, 0].reshape(-1), top_k=self.host_prefetch_k
+                    )
+
+        if shared:
+            # Non-anchor layers reuse the anchor's q from their own projection.
+            q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+            q = apply_rope_single(q, cos, sin)
+            if past is not None:
+                raise ValueError("non-anchor shared layers must not own a cache")
 
         if memory is not None:
             c_mem = self.kv_down(memory.tokens)
@@ -586,41 +701,102 @@ class LatentAttention(nn.Module):
             k_all, v_all = k_text, v_text
 
         mem_len = k_all.shape[2] - k_text.shape[2]
+        shared_decode = shared and shared_past_len > 0
         attn_mask = causal_validity_mask(
             bsz,
             seq_len,
-            c_all.shape[1],
+            c_stored.shape[1],
             mem_len,
-            None if past is None else past.length,
+            shared_past_len if shared_decode else (None if past is None else past.length),
             attention_mask,
             None if memory is None else memory.mask,
             x.device,
         )
-        y = grouped_sdpa(
-            q, k_all, v_all, self.n_heads, self.n_kv_heads, attn_mask, past is None
+
+        use_sparse = (
+            self.sparse_topk > 0
+            and past is None
+            and not shared_decode
+            and attention_mask is None
         )
+        if use_sparse:
+            repeat = self.n_heads // self.n_kv_heads
+            k_sparse = k_text.repeat_interleave(repeat, dim=1) if repeat > 1 else k_text
+            v_sparse = v_text.repeat_interleave(repeat, dim=1) if repeat > 1 else v_text
+            prefix_k = prefix_v = prefix_mask = None
+            if memory is not None:
+                mem_k, mem_v = self._up(self.kv_down(memory.tokens))
+                prefix_k = mem_k.repeat_interleave(repeat, dim=1) if repeat > 1 else mem_k
+                prefix_v = mem_v.repeat_interleave(repeat, dim=1) if repeat > 1 else mem_v
+                prefix_mask = memory.mask
+            shared_indices = None
+            if index_state is not None and not self.run_indexer:
+                shared_indices = index_state.indices
+            if self.sparse_selector == "hierarchical":
+                indices = select_blocks_hierarchical(
+                    q,
+                    k_sparse,
+                    self.sparse_block_size,
+                    self.sparse_topk,
+                    self.sparse_local,
+                    shared_indices=shared_indices,
+                    beam_width=self.sparse_beam_width,
+                    branching=self.sparse_branching,
+                    reference_queries=self.reference_queries,
+                    top_p=self.sparse_top_p,
+                )
+            else:
+                indices = select_blocks(
+                    q,
+                    k_sparse,
+                    self.sparse_block_size,
+                    self.sparse_topk,
+                    self.sparse_local,
+                    shared_indices=shared_indices,
+                )
+            if index_state is not None and self.run_indexer:
+                index_state.indices = indices
+            y = block_sparse_attention(
+                q,
+                k_sparse,
+                v_sparse,
+                block_size=self.sparse_block_size,
+                topk_blocks=self.sparse_topk,
+                local_blocks=self.sparse_local,
+                indices=indices,
+                prefix_k=prefix_k,
+                prefix_v=prefix_v,
+                prefix_mask=prefix_mask,
+            )
+        else:
+            y = grouped_sdpa(
+                q,
+                k_all,
+                v_all,
+                self.n_heads,
+                self.n_kv_heads,
+                attn_mask,
+                past is None and not shared_decode,
+            )
 
         present = None
-        if use_cache:
+        if use_cache and not shared:
             score = accumulated_score(q[:, :, -1], k_text, score, self.n_kv_heads)
             keep = eviction_indices(score, self.cache_budget, self.cache_window)
             if keep is not None:
-                if self.host_store is not None and bsz > 1:
-                    raise ValueError("host paging currently supports batch size 1")
-                if (
-                    self.host_store is not None
-                    and bsz == 1
-                    and isinstance(c_stored, torch.Tensor)
-                ):
-                    evicted = torch.ones(
-                        c_stored.shape[1], dtype=torch.bool, device=x.device
-                    )
-                    evicted[keep[0]] = False
-                    index = evicted.nonzero(as_tuple=False).squeeze(1)
-                    if index.numel():
-                        c_evicted = c_stored[0].index_select(0, index)
-                        pos_evicted = pos_all[0].index_select(0, index)
-                        self.host_store.put((c_evicted, pos_evicted))
+                if self.host_store is not None:
+                    total = c_stored.shape[1]
+                    for b in range(bsz):
+                        evicted = torch.ones(total, dtype=torch.bool, device=x.device)
+                        evicted[keep[b]] = False
+                        index = evicted.nonzero(as_tuple=False).squeeze(1)
+                        if index.numel():
+                            self.host_store.put(
+                                (
+                                    _spill_row(c_stored, b, 1, index),
+                                    pos_all[b].index_select(0, index),
+                                )
+                            )
                 c_stored = gather_cache(c_stored, 1, keep)
                 pos_all = pos_all.gather(1, keep)
                 score = score.gather(1, keep)
@@ -631,6 +807,15 @@ class LatentAttention(nn.Module):
                 budget=self.cache_budget,
                 window=self.cache_window,
             )
+
+        if share_state is not None and share_anchor:
+            if use_cache:
+                assert present is not None
+                share_state.latents[share_key] = SharedLatent(present.c, present.pos)
+            else:
+                share_state.latents[share_key] = SharedLatent(
+                    cache_detach(c_stored), pos_all
+                )
 
         y = y.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         return self.o_proj(y), present

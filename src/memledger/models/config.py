@@ -44,9 +44,16 @@ class ModelConfig:
     sparse_top_p: float = 0.0  # >0 enables adaptive top-p node expansion
     index_every: int = 1  # layers between indexer runs; other layers reuse indices
     kv_latent_dim: int = 0  # 0 = materialized GQA cache; >0 = latent (MLA-style) cache
+    kv_share_layers: int = 1  # latent KV sharing group size (1 = per-layer cache)
     kv_bits: int = 16  # 16 = unquantized; 8, 4, or 2 = packed cache
     host_paging: bool = False  # spill evicted cache entries to host memory
     host_blocks: int = 0  # host store capacity in blocks; 0 = unbounded
+    host_prefetch_k: int = 0  # >0 prefetches top-k host blocks before decode
+    # OpMech consolidation control for looped passes (early settled exit).
+    opmech_enabled: bool = False
+    opmech_eps: float = 0.05
+    opmech_window: int = 3
+    opmech_cost: float = 0.2
     loop_passes: int = 1  # >1 reuses layers in [loop_start, loop_end)
     loop_start: int = 0
     loop_end: int = 0  # 0 means n_layers
@@ -74,8 +81,14 @@ class ModelConfig:
             raise ValueError("kv_bits must be 2, 4, 8, or 16")
         if self.host_blocks < 0:
             raise ValueError("host_blocks must be non-negative")
-        if self.host_paging and self.kv_bits < 16:
-            raise ValueError("host paging currently stores unquantized cache blocks only")
+        if self.host_prefetch_k < 0:
+            raise ValueError("host_prefetch_k must be non-negative")
+        if self.opmech_eps <= 0:
+            raise ValueError("opmech_eps must be positive")
+        if self.opmech_window < 1:
+            raise ValueError("opmech_window must be at least 1")
+        if self.opmech_cost < 0:
+            raise ValueError("opmech_cost must be non-negative")
         if self.linear_attention_every < 0:
             raise ValueError("linear_attention_every must be non-negative")
         if self.gla_chunk_size <= 0:
@@ -90,8 +103,10 @@ class ModelConfig:
             raise ValueError("sparse_block_size must be positive")
         if self.sparse_topk_blocks < 0 or self.sparse_local_blocks < 0:
             raise ValueError("sparse block counts must be non-negative")
-        if self.kv_latent_dim > 0 and self.sparse_topk_blocks > 0:
-            raise ValueError("sparse attention is not yet supported with latent KV")
+        if self.kv_share_layers < 1:
+            raise ValueError("kv_share_layers must be at least 1")
+        if self.kv_share_layers > 1 and self.kv_latent_dim <= 0:
+            raise ValueError("cross-layer KV sharing requires latent KV (kv_latent_dim > 0)")
         if self.sparse_selector not in ("blocks", "hierarchical"):
             raise ValueError("sparse_selector must be 'blocks' or 'hierarchical'")
         if self.sparse_beam_width < 1:
@@ -182,8 +197,7 @@ class ModelConfig:
             attn = 2 * d * d + 2 * d * self.n_kv_heads * self.head_dim
         attn_layer = attn + 3 * d * d_ff + 2 * d
         if (
-            self.kv_latent_dim == 0
-            and self.sparse_selector == "hierarchical"
+            self.sparse_selector == "hierarchical"
             and self.sparse_ref_queries > 0
         ):
             attn_layer += self.n_heads * self.sparse_ref_queries * self.head_dim
@@ -205,10 +219,15 @@ class ModelConfig:
 
 
 def preset_50m(**overrides) -> ModelConfig:
-    """~49.8M parameters with tied embeddings and an 8K vocabulary."""
+    """50M-class transformer with the shared 64K byte-level BPE vocabulary.
+
+    The transformer geometry is unchanged; the tied 65,536 x 512 input/output
+    embedding brings the total to ~79.2M parameters. That total is the honest
+    count for this real tokenizer choice (50M-class backbone plus embedding).
+    """
     cfg = ModelConfig(
         name="50m",
-        vocab_size=8192,
+        vocab_size=65_536,
         d_model=512,
         n_layers=12,
         n_heads=8,
@@ -274,5 +293,39 @@ def preset_tiny(**overrides) -> ModelConfig:
         head_dim=16,
         mlp_mult=2,
         max_seq_len=256,
+    )
+    return replace(cfg, **overrides) if overrides else cfg
+
+
+def preset_150m(**overrides) -> ModelConfig:
+    """~156M-parameter proxy model for the P0 attention-variant bake-off."""
+    cfg = ModelConfig(
+        name="150m",
+        vocab_size=8192,
+        d_model=1024,
+        n_layers=9,
+        n_heads=16,
+        n_kv_heads=4,
+        head_dim=64,
+        mlp_mult=4,
+        max_seq_len=2048,
+    )
+    return replace(cfg, **overrides) if overrides else cfg
+
+
+def preset_1_5b(**overrides) -> ModelConfig:
+    """1.5B-class target geometry from docs/design.md Section 13."""
+    cfg = ModelConfig(
+        name="1.5b",
+        vocab_size=65536,
+        d_model=2048,
+        n_layers=24,
+        n_heads=16,
+        n_kv_heads=4,
+        head_dim=128,
+        mlp_mult=4,
+        max_seq_len=4_194_304,
+        kv_latent_dim=256,
+        kv_share_layers=2,
     )
     return replace(cfg, **overrides) if overrides else cfg

@@ -19,9 +19,14 @@ paper/main.md           paper draft (results TBD)
 docs/claims.md          claim definitions and reporting rules
 src/memledger/          python package
   eval/efficiency.py    memory accounting (GPU / host / disk, bytes per token, ratios)
-  models/               transformer backbone, 50M / tiny presets
-  data/                 byte tokenizer, NIAH dataset
+  models/               transformer backbone, 50M / 150M / 1.5B presets
+  data/                 byte/word tokenizer, NIAH dataset
   data/generators/      synthetic long-context tasks with exact ground truth
+  ledger.py             exact verbatim ledger + identifier index
+  sketch.py             hierarchical summary sketch + dense retrieval
+  events.py             append-only event log + checkpoint replay
+  router.py             rule and learned memory routers
+  train/losses.py       memory-specialization training objectives
 scripts/                train_smoke.py, train_niah.py
 tests/                  unit tests (stdlib unittest)
 ```
@@ -58,10 +63,18 @@ M0 in progress:
 - [x] OpMech order-gap control primitives
 - [x] RAdam optimizer
 - [x] exact answer path (verbatim ledger copy)
+- [x] hierarchical summary sketch + dense retrieval
+- [x] append-only event log + checkpoint replay
+- [x] rule router + learned router with uncertainty fallback
+- [x] cross-layer latent KV sharing
+- [x] sparse attention with latent KV
+- [x] multi-sequence, quantized, prefetching host paging
+- [x] memory-specialization losses (KL, InfoNCE, routing, state, budget)
+- [x] OpMech gap-driven loop control
+- [x] 150M proxy and 1.5B target presets
 - [x] closed-form parameter count + inference footprint budget
 - [x] byte tokenizer + NIAH dataset
 - [ ] 50M training smoke test
-- [ ] full-KV reference numbers at 32K/128K
-- [ ] tokenizer decision for the real model
+- [x] full-KV reference numbers at 32K/128K
+- [x] tokenizer decision for the real model
 - [ ] data pipeline smoke test
-- [ ] 150M proxy model scaffold

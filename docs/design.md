@@ -377,8 +377,9 @@ N = Vd + \sum_{\ell \in \text{attn}} \left(d^2 + d\,d_c + 2 d_c H_{kv} d_h + d^2
 + \sum_{\ell \in \text{gla}} \left(4d^2 + dH + 3 d d_{ff} + 2d\right) + d .
 $$
 
-The 50M proxy today: $V=8192$, $d=512$, $L=12$, $H=8$, $H_{kv}=2$, $d_h=64$,
-$d_{ff}=2048$, GQA, $N=49{,}820{,}160$.
+The 50M-class proxy today: $V=65{,}536$ (shared 64K byte-level BPE), $d=512$,
+$L=12$, $H=8$, $H_{kv}=2$, $d_h=64$, $d_{ff}=2048$, GQA, $N=79{,}180{,}288$
+(50M-class backbone plus the 33.6M-parameter tied embedding).
 
 ## 14. Open design decisions
 

@@ -432,3 +432,35 @@ probably a curriculum (fewer needles / shorter haystacks first).
 - Removed the stale top-level `data/` duplicate and added `.gitignore`.
 - Full suite after fixes: **196 tests, OK** (45.7 s; one sparse-tensor warning
   from the RAdam test fixture).
+
+## 2026-12-25
+
+**M0 reference numbers and tokenizer decision**
+
+- `eval/efficiency.py`: `ModelSpec.from_config`, `FullKVReference`, and
+  `full_kv_reference` compute reproducible materialized fp16 GQA baselines at
+  32K/128K. Values: 50M `6,144 B/token` → `192 MiB / 768 MiB`; 150M
+  `9,216 B/token` → `288 MiB / 1,152 MiB`; 1.5B `49,152 B/token` →
+  `1.5 GiB / 6.0 GiB`.
+- `data/tokenizer_plan.py`: locked the real 1.5B tokenizer to **65,536-token
+  byte-level BPE** (`train-64k-byte-level-bpe`) on a 10B-token sample. Tied
+  embedding cost is `134.2M` params / `256 MiB` fp16 (`~8.6%` of the 1.56B
+  target); a 128K open vocab would double that to `512 MiB`.
+- Reproduce both with `PYTHONPATH=src python3 scripts/reference_numbers.py`.
+- Added `tests/test_tokenizer_plan.py` and extended `tests/test_efficiency.py`;
+  full suite: **246 tests, OK** (65.1 s).
+
+**50M preset uses the shared 64K byte-level BPE vocabulary**
+
+- `preset_50m` now uses `vocab_size=65536`; transformer geometry is unchanged
+  (`d_model=512`, 12 layers, 8/2 heads, head_dim 64, 6,144 B/token KV).
+- Honest total parameter counts with tied embeddings: base **79,180,288**,
+  hybrid **80,372,248**, MLA **78,197,248** (about 33.6M params / 64 MiB of the
+  base count is the 64K embedding). This is the accepted ~78–79M total rather
+  than calling the old 49.8M 8K-vocab model a 64K-tokenizer model.
+- `scripts/pretrain.py` default `--vocab-size` and
+  `colab_pretrain.ipynb` `VOCAB_SIZE` are now 65,536. Both Colab notebooks
+  print the 50M 64K embedding cost, preset parameter count, and 50M full-KV
+  reference sizes at 32K/128K; stale 16K/byte-vocab export notes were updated
+  (64K 50M trainer checkpoint ~0.95 GB with fp32 optimizer state).
+- Full suite re-run: **246 tests, OK** (99.1 s).

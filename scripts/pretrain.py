@@ -228,7 +228,7 @@ def main() -> None:
     parser.add_argument("--local-text-file", default=None)
     parser.add_argument("--tokenizer-path", default="/content/memledger-tokenizer/tokenizer.json")
     parser.add_argument("--tokenizer-docs", type=int, default=20000)
-    parser.add_argument("--vocab-size", type=int, default=16384)
+    parser.add_argument("--vocab-size", type=int, default=65536)
     parser.add_argument("--seq-len", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=2)

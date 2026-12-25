@@ -8,6 +8,8 @@ from .config import (
     preset_50m_looped,
     preset_50m_mla,
     preset_50m_stage_looped,
+    preset_1_5b,
+    preset_150m,
     preset_tiny,
 )
 
@@ -19,5 +21,7 @@ __all__ = [
     "preset_50m_looped",
     "preset_50m_mla",
     "preset_50m_stage_looped",
+    "preset_1_5b",
+    "preset_150m",
     "preset_tiny",
 ]

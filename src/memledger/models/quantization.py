@@ -107,7 +107,12 @@ class QuantizedTensor:
         )
 
     def detach(self) -> "QuantizedTensor":
-        return QuantizedTensor(self.data, self.scale.detach(), self.bits)
+        return QuantizedTensor(self.data.detach(), self.scale.detach(), self.bits)
+
+    def to(self, device: torch.device | str) -> "QuantizedTensor":
+        return QuantizedTensor(
+            self.data.to(device), self.scale.to(device), self.bits
+        )
 
 
 def _expand_index(index: torch.Tensor, target: list[int], dim: int) -> torch.Tensor:

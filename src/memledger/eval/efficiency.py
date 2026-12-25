@@ -52,6 +52,35 @@ class ModelSpec:
             if getattr(self, field_name) <= 0:
                 raise ValueError(f"{field_name} must be positive")
 
+    @classmethod
+    def from_config(
+        cls,
+        cfg: ModelConfig,
+        *,
+        dtype_bytes: int = 2,
+    ) -> "ModelSpec":
+        """Materialized-KV geometry for a model config.
+
+        Linear-attention layers do not own a KV cache, so they are excluded
+        from the layer count. Latent configs are materialized here because
+        this spec is the full-KV baseline.
+        """
+        n_linear = (
+            cfg.n_layers // cfg.linear_attention_every
+            if cfg.linear_attention_every
+            else 0
+        )
+        n_kv_layers = cfg.n_layers - n_linear
+        if n_kv_layers <= 0:
+            raise ValueError("config has no attention layers with a KV cache")
+        return cls(
+            name=cfg.name,
+            n_layers=n_kv_layers,
+            n_kv_heads=cfg.n_kv_heads,
+            head_dim=cfg.head_dim,
+            dtype_bytes=dtype_bytes,
+        )
+
     def kv_bytes_per_token(self) -> int:
         """K and V, for every layer, KV head, and head dimension."""
         return 2 * self.n_layers * self.n_kv_heads * self.head_dim * self.dtype_bytes
@@ -67,6 +96,58 @@ def kv_cache_bytes(model: ModelSpec, tokens: int, bits: float = 16.0) -> int:
     if bits <= 0:
         raise ValueError("bits must be positive")
     return int(model.kv_bytes(tokens) * bits / 16.0)
+
+
+@dataclass(frozen=True)
+class FullKVReference:
+    """One materialized full-KV baseline entry at a fixed context length."""
+
+    model: str
+    context: int
+    kv_bytes_per_token: int
+    total_bytes: int
+    n_layers: int
+    n_kv_heads: int
+    head_dim: int
+    dtype_bytes: int = 2
+
+    @property
+    def bytes_per_token(self) -> int:
+        return self.kv_bytes_per_token
+
+
+def full_kv_reference(
+    cfg: ModelConfig,
+    contexts: tuple[int, ...] = (32_768, 131_072),
+    *,
+    dtype_bytes: int = 2,
+) -> tuple[FullKVReference, ...]:
+    """Reproducible full-KV numbers for a config at each context length.
+
+    This is the uncompressed, materialized GQA baseline: K and V for every
+    attention layer, ``n_kv_heads * head_dim`` elements each, at 16-bit by
+    default. It deliberately ignores latent-shaping and linear-attention
+    compression so it can serve as the reference.
+    """
+    if not contexts:
+        raise ValueError("contexts must not be empty")
+    if any(context < 0 for context in contexts):
+        raise ValueError("contexts must be non-negative")
+    spec = ModelSpec.from_config(cfg, dtype_bytes=dtype_bytes)
+    per_token = spec.kv_bytes_per_token()
+    return tuple(
+        FullKVReference(
+            model=spec.name,
+            context=int(context),
+            kv_bytes_per_token=per_token,
+            total_bytes=spec.kv_bytes(int(context)),
+            n_layers=spec.n_layers,
+            n_kv_heads=spec.n_kv_heads,
+            head_dim=spec.head_dim,
+            dtype_bytes=spec.dtype_bytes,
+        )
+        for context in contexts
+    )
 
 
 @dataclass

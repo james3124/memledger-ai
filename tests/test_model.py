@@ -28,6 +28,8 @@ class TestModelConfig(unittest.TestCase):
         self.assertEqual(cfg.d_model, cfg.n_heads * cfg.head_dim)
         self.assertEqual(cfg.n_heads % cfg.n_kv_heads, 0)
         self.assertEqual(cfg.d_ff, 2048)
+        self.assertEqual(cfg.vocab_size, 65_536)
+        self.assertEqual(cfg.parameter_count(), 79_180_288)
 
     def test_rejects_bad_geometry(self):
         with self.assertRaises(ValueError):
@@ -48,20 +50,20 @@ class TestMemLedgerLM(unittest.TestCase):
     def test_parameter_count_of_50m_preset(self):
         model = MemLedgerLM(preset_50m())
         n = count_parameters(model)
-        self.assertGreater(n, 48_000_000)
-        self.assertLess(n, 52_000_000)
+        self.assertGreater(n, 78_000_000)
+        self.assertLess(n, 80_000_000)
 
     def test_hybrid_preset_is_50m_class(self):
         model = MemLedgerLM(preset_50m_hybrid())
         n = count_parameters(model)
-        self.assertGreater(n, 48_000_000)
-        self.assertLess(n, 54_000_000)
+        self.assertGreater(n, 79_000_000)
+        self.assertLess(n, 81_000_000)
 
     def test_mla_preset_is_50m_class(self):
         model = MemLedgerLM(preset_50m_mla())
         n = count_parameters(model)
-        self.assertGreater(n, 47_500_000)
-        self.assertLess(n, 51_000_000)
+        self.assertGreater(n, 77_500_000)
+        self.assertLess(n, 79_000_000)
 
     def test_closed_form_matches_module_count(self):
         for cfg in (preset_50m(), preset_50m_hybrid(), preset_50m_mla(), preset_tiny()):
