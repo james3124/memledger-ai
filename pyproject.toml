@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memledger-ai"
+dynamic = ["version"]
+description = "A budgeted, verifiable memory hierarchy for long-horizon language models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+test = []
+
+[tool.setuptools.dynamic]
+version = { attr = "memledger.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
