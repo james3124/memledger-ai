@@ -14,6 +14,10 @@ dependencies = [
 
 [project.optional-dependencies]
 test = []
+pretrain = [
+    "datasets>=2.20",
+    "tokenizers>=0.20,<1",
+]
 
 [tool.setuptools.dynamic]
 version = { attr = "memledger.__version__" }
