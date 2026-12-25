@@ -9,8 +9,10 @@ loaded from --tokenizer-path) and saved next to the checkpoints.
 """
 
 import argparse
+import json
 import math
 import os
+import random
 import sys
 import time
 from dataclasses import asdict
@@ -107,6 +109,101 @@ class PretrainStream(Dataset):
         return next(self._iterator)
 
 
+def download_parquet_files(
+    dataset_id: str, config_name: str, max_files: int, local_dir: Path
+) -> list[Path]:
+    from huggingface_hub import hf_hub_download, list_repo_files
+
+    prefix = "sample/10BT/" if config_name == "sample-10BT" else (f"{config_name}/" if config_name else "")
+    files = sorted(
+        name
+        for name in list_repo_files(dataset_id, repo_type="dataset")
+        if name.startswith(prefix) and name.endswith(".parquet")
+    )
+    if max_files > 0:
+        files = files[:max_files]
+    if not files:
+        raise FileNotFoundError(f"No parquet files found under {prefix!r} in {dataset_id}")
+    local_dir.mkdir(parents=True, exist_ok=True)
+    downloaded = []
+    for name in files:
+        print(f"downloading {name}")
+        downloaded.append(
+            Path(hf_hub_download(dataset_id, filename=name, repo_type="dataset", local_dir=str(local_dir)))
+        )
+    return downloaded
+
+
+def iter_file_documents(files: list[Path], text_field: str):
+    from datasets import load_dataset
+
+    dataset = load_dataset("parquet", data_files=[str(p) for p in files], split="train")
+    for row in dataset:
+        text = row.get(text_field)
+        if text:
+            yield text
+
+
+def write_tokenized_dataset(
+    documents: Iterable[str],
+    tokenizer,
+    seq_len: int,
+    output_path: Path,
+    max_documents: int = 0,
+) -> dict:
+    import numpy as np
+
+    vocab_size = tokenizer.get_vocab_size() if hasattr(tokenizer, "get_vocab_size") else getattr(tokenizer, "vocab_size", 256)
+    dtype = np.uint16 if vocab_size <= 65535 else np.int32
+    eos_id = tokenizer.token_to_id("<eos>") if hasattr(tokenizer, "token_to_id") else 10
+    if eos_id is None:
+        eos_id = 10
+    width = seq_len + 1
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(output_path.name + ".tmp")
+    buffer: list[int] = []
+    blocks = 0
+    docs = 0
+    with open(temporary, "wb") as handle:
+        for document in documents:
+            docs += 1
+            buffer.extend(encode_text(tokenizer, document))
+            buffer.append(eos_id)
+            while len(buffer) >= width:
+                handle.write(np.array(buffer[:width], dtype=dtype).tobytes())
+                buffer = buffer[width:]
+                blocks += 1
+            if max_documents and docs >= max_documents:
+                break
+    temporary.replace(output_path)
+    metadata = {
+        "blocks": blocks,
+        "tokens": blocks * width,
+        "documents": docs,
+        "seq_len": seq_len,
+        "vocab_size": int(vocab_size),
+        "dtype": np.dtype(dtype).name,
+    }
+    output_path.with_suffix(".json").write_text(json.dumps(metadata, indent=2))
+    return metadata
+
+
+def iter_tokenized_blocks(path: Path, seq_len: int, seed: int = 42):
+    import numpy as np
+
+    metadata = json.loads(path.with_suffix(".json").read_text())
+    dtype = np.dtype(metadata["dtype"])
+    data = np.memmap(path, dtype=dtype, mode="r").reshape(-1, seq_len + 1)
+    if len(data) == 0:
+        raise ValueError("tokenized dataset is empty")
+    rng = random.Random(seed)
+    while True:
+        order = list(range(len(data)))
+        rng.shuffle(order)
+        for index in order:
+            yield data[index].tolist()
+
+
 def save_checkpoint(path: Path, model, optimizer, step: int, extra: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -152,6 +249,12 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--prepare-data", action="store_true")
+    parser.add_argument("--use-tokenized-data", action="store_true")
+    parser.add_argument("--data-dir", default="/content/datasets/fineweb-edu-sample")
+    parser.add_argument("--download-files", type=int, default=7)
+    parser.add_argument("--tokenized-path", default="/content/memledger-data/train.bin")
+    parser.add_argument("--max-documents", type=int, default=0)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -159,11 +262,54 @@ def main() -> None:
     checkpoint_path = checkpoint_dir / "pretrain-adamw.pt"
     tokenizer_path = Path(args.tokenizer_path)
 
+    from tokenizers import Tokenizer
+
+    if args.prepare_data:
+        if args.local_text_file:
+            all_documents = iter_documents(
+                args.dataset, args.config_name, args.text_field, args.local_text_file
+            )
+        else:
+            files = download_parquet_files(
+                args.dataset,
+                args.config_name,
+                args.download_files,
+                Path(args.data_dir),
+            )
+            print(f"downloaded {len(files)} parquet files to {args.data_dir}")
+            all_documents = iter_file_documents(files, args.text_field)
+
+        if tokenizer_path.exists():
+            tokenizer = Tokenizer.from_file(str(tokenizer_path))
+            document_stream = all_documents
+        else:
+            print(f"training BPE tokenizer on first {args.tokenizer_docs} documents")
+            sample_docs: list[str] = []
+            for document in all_documents:
+                sample_docs.append(document)
+                if len(sample_docs) >= args.tokenizer_docs:
+                    break
+            tokenizer = train_bpe_tokenizer(sample_docs, args.vocab_size, tokenizer_path)
+
+            def chained_documents():
+                yield from sample_docs
+                yield from all_documents
+
+            document_stream = chained_documents()
+
+        metadata = write_tokenized_dataset(
+            document_stream,
+            tokenizer,
+            args.seq_len,
+            Path(args.tokenized_path),
+            max_documents=args.max_documents,
+        )
+        print(f"tokenized dataset: {args.tokenized_path} {metadata}")
+        return
+
     documents = iter_documents(
         args.dataset, args.config_name, args.text_field, args.local_text_file
     )
-
-    from tokenizers import Tokenizer
 
     if tokenizer_path.exists():
         tokenizer = Tokenizer.from_file(str(tokenizer_path))
@@ -210,9 +356,14 @@ def main() -> None:
         start_step = int(checkpoint["step"]) + 1
         print(f"resumed at step {start_step}")
 
+    def make_block_iter():
+        if args.use_tokenized_data:
+            return iter_tokenized_blocks(Path(args.tokenized_path), args.seq_len, args.seed)
+        return token_blocks(document_stream, tokenizer, args.seq_len)
+
+    block_iter = make_block_iter()
     if args.gla_init == "dami" and start_step == 1:
         calibration_batches = []
-        block_iter = token_blocks(document_stream, tokenizer, args.seq_len)
         for _ in range(4):
             try:
                 calibration_batches.append(next(block_iter))
@@ -226,14 +377,8 @@ def main() -> None:
             )
             model.calibrate_gla_biases([inputs])
             print(f"calibrated DAMI biases on {len(calibration_batches)} batches")
-            # Rebuild the stream to avoid losing calibration documents.
-            document_stream = iter_documents(
-                args.dataset, args.config_name, args.text_field, args.local_text_file
-            )
-            # Tokenizer/documents are deterministic for the local-file path; for
-            # streaming datasets this simply restarts the stream.
-    else:
-        block_iter = token_blocks(document_stream, tokenizer, args.seq_len)
+            if args.use_tokenized_data:
+                block_iter = make_block_iter()
 
     model.train()
     ema_loss: float | None = None
